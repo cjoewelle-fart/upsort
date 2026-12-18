@@ -13,12 +13,17 @@ What it does (deterministic: same Pillow, pillow-heif and ffmpeg give the same f
      keeps them: one after another, on 32 KB cluster boundaries, file table gone.
   3. Runs real PhotoRec on the image (photorec on PATH, or --photorec), so the folder has
      PhotoRec's own recup_dir.N folders, f<sector> names, dates and report.xml. With
-     --mimic, or when PhotoRec isn't found, it writes the same layout itself instead.
+     --mimic it writes the same layout itself instead (different counts: see PILOT_KEY).
   4. Writes the answer key, work_dir/pilot-key.json: the expected group of every recovered
      file and the totals the app should show.
   5. With --zip, zips the folder as OUT.zip (one folder inside: "Recovered from old phone").
 
-Needs: Pillow, numpy, pillow-heif (iPhone photos), ffmpeg with libx264.
+Needs: Pillow, numpy, pillow-heif (iPhone photos), ffmpeg with libx264, PhotoRec 7.1.
+Without --mimic it stops before doing any work if PhotoRec or pillow-heif is missing, and
+stops with an error if the folder doesn't come out as the 523 files in PILOT_KEY (the
+numbers scripts/pilot-e2e.mjs and team/research/pilot-folder.md check). Missing either
+used to fall back silently: no PhotoRec gave the mimic layout (96 app files, 3 cut-off
+videos) and no pillow-heif dropped the 10 iPhone photos, so 529 files instead of 523.
 Check the app's engine against the key:
   PILOT_DIR="work_dir/Recovered from old phone" PILOT_KEY=work_dir/pilot-key.json \
     npx vitest run eval/pilot.eval.test.ts --silent=false
@@ -59,9 +64,31 @@ opt = lambda name: args[args.index(name) + 1] if name in args else None
 pos = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] not in ("--photorec", "--zip", "--cache"))]
 work = os.path.abspath(pos[0] if pos else "fixtures/pilot")
 zip_out = opt("--zip")
-photorec = None if "--mimic" in args else (opt("--photorec") or shutil.which("photorec"))
+mimic = "--mimic" in args
+photorec = None if mimic else (opt("--photorec") or shutil.which("photorec"))
 if photorec and os.sep in photorec:
     photorec = os.path.abspath(photorec)  # PhotoRec runs from inside work_dir
+
+# What the pilot folder must hold (team/research/pilot-folder.md, scripts/pilot-e2e.mjs).
+PILOT_KEY = {"files": 523, "groups": {"keep": 214, "small": 204, "duplicate": 22, "damaged": 2, "system": 81},
+             "keep_photos": 208, "keep_videos": 6}
+
+# Fail before the slow part when the folder can't come out as the key says.
+need = []
+if not mimic and not photorec:
+    need.append("PhotoRec isn't on the PATH: install TestDisk/PhotoRec 7.1 or pass --photorec PATH")
+elif photorec and not (os.access(photorec, os.X_OK) or shutil.which(photorec)):
+    need.append(f"--photorec {photorec} isn't an executable file")
+if not mimic and pillow_heif is None:
+    need.append("pillow-heif isn't installed (pip install pillow-heif): without it the 10 iPhone photos are left out")
+if not shutil.which("ffmpeg") and not (opt("--cache") and os.path.exists(opt("--cache"))):
+    need.append("ffmpeg isn't on the PATH")
+if need:
+    sys.exit("make_pilot_folder: can't build the pilot folder the key describes (523 files):\n  - " + "\n  - ".join(need)
+             + "\nUse --mimic for a PhotoRec-free stand-in (its counts don't match the pilot key).")
+if mimic:
+    print("--mimic: writing PhotoRec's layout without PhotoRec; counts will NOT match the pilot key (523 files)"
+          + ("" if pillow_heif else ", and pillow-heif is missing so there are no iPhone photos"), file=sys.stderr)
 
 rng = random.Random(SEED)
 nrng = np.random.default_rng(SEED)
@@ -292,9 +319,26 @@ def video(date_iso, seconds, w=1280, h=720):
            "-filter_complex", f"[0:v]crop={w}:{h}:x='(iw-{w})*t/{seconds}':y=0,noise=alls=6:allf=t+u:all_seed=5,format=yuv420p[v]",
            "-map", "[v]", "-map", "1:a", "-t", str(seconds), "-c:v", "libx264", "-preset", "medium", "-crf", "27",
            "-threads", "1", "-c:a", "aac", "-b:a", "64k", "-metadata", f"creation_time={date_iso}",
+           "-movflags", "-faststart",  # moov at the end, like a phone: some ffmpeg builds default to +faststart
            "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact", out]
-    subprocess.run(cmd, check=True)
-    return open(out, "rb").read()
+    # Some sandboxes put an ffmpeg launcher first on the PATH that swaps -preset medium for veryfast
+    # and turns faststart on; this switches its changes off (other ffmpegs ignore the variable).
+    subprocess.run(cmd, check=True, env={**os.environ, "SANDBOX_FFMPEG_VERYFAST_DEFAULT": "0", "SANDBOX_FFMPEG_FASTSTART": "0"})
+    data = open(out, "rb").read()
+    # The cut-off videos only read as damaged if 'moov' comes after 'mdat' (cutting the file loses it).
+    boxes, i = [], 0
+    while i + 8 <= len(data):
+        size = int.from_bytes(data[i:i + 4], "big")
+        if size == 1:
+            size = int.from_bytes(data[i + 8:i + 16], "big")
+        boxes.append(data[i + 4:i + 8].decode("latin-1"))
+        if size < 8:
+            break
+        i += size
+    if "moov" not in boxes or "mdat" not in boxes or boxes.index("moov") < boxes.index("mdat"):
+        sys.exit(f"make_pilot_folder: ffmpeg ({shutil.which('ffmpeg')}) wrote the MP4 boxes as {boxes}; the pilot "
+                 "key needs 'moov' after 'mdat' (no faststart), or the cut-off videos stop looking damaged")
+    return data
 
 
 # --------------------------------------------------------------------------------------------
@@ -341,7 +385,7 @@ else:
                 it["img"] = img
                 iphone.append(it)
     else:
-        print("pillow-heif not installed: no iPhone (HEIC) photos")
+        print("pillow-heif not installed: no iPhone (HEIC) photos", file=sys.stderr)  # only reachable with --mimic
 
     # Photos saved from Messenger: resized, every detail stripped (no date, no camera)
     messenger = []
@@ -537,6 +581,22 @@ summary = {
 }
 json.dump({"summary": summary, "files": key}, open(os.path.join(work, "pilot-key.json"), "w"), indent=1)
 print(json.dumps(summary, indent=1))
+# Fingerprints to compare two builds: the card image, and every recovered file's name and hash
+# (PhotoRec's report.xml is left out: it holds the run's date and time).
+card_sha = hashlib.sha256()
+with open(card, "rb") as fh:
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        card_sha.update(chunk)
+folder_sha = hashlib.sha256("".join(f"{k} {v['sha256']}\n" for k, v in sorted(key.items()) if not k.endswith("report.xml")).encode())
+print(f"fingerprint: {len(key)} files, card.img sha256 {card_sha.hexdigest()[:16]}, folder sha256 {folder_sha.hexdigest()[:16]}")
+
+if not mimic:
+    got = {"files": summary["files"], "groups": counts, "keep_photos": summary["keep_photos"], "keep_videos": summary["keep_videos"]}
+    if got != PILOT_KEY:
+        diff = [f"  {k}: key {PILOT_KEY[k]}, got {got[k]}" for k in PILOT_KEY if got[k] != PILOT_KEY[k]]
+        sys.exit(f"make_pilot_folder: the folder ({made_by}) doesn't match the pilot key:\n" + "\n".join(diff)
+                 + "\nThe key was made with PhotoRec 7.1 and pillow-heif; check those versions. Don't use this folder for pilot-e2e.")
+    print(f"matches the pilot key: {PILOT_KEY['files']} files, groups {PILOT_KEY['groups']}")
 
 if zip_out:
     zip_out = os.path.abspath(zip_out)
